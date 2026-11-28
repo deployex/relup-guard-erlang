@@ -78,10 +78,47 @@ if [ -f "$VM_ARGS_FILE" ]; then
   echo '-kernel inet_dist_use_interface {127,0,0,1}' >> "$VM_ARGS_FILE"
 fi
 
+# stop only works on a node that answers. One that is still booting when
+# this script gives up, or that hangs, would be left running on the runner,
+# so what stop could not reach is ended by its node name, which is unique to
+# this run and is on the command line of its processes.
 cleanup() {
   ./bin/"${RELEASE_NAME}" stop >/dev/null 2>&1 || true
+  pkill -f "relup_guard_erlang_old_${UNIQUE_SUFFIX}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+# GNU timeout is not part of macOS, and gtimeout only exists there once
+# coreutils is installed. Perl is on every macOS and Linux runner, so it is
+# the last resort: it runs the command as a child, and on the alarm sends it
+# TERM, then KILL five seconds later (what -k 5 does), and exits 124, the
+# code GNU timeout uses, so the caller checks one value.
+run_with_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$seconds" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout -k 5 "$seconds" "$@"
+  else
+    # shellcheck disable=SC2016
+    perl -e '
+      my $seconds = shift;
+      my $pid = fork();
+      if ($pid == 0) { exec @ARGV or exit 127 }
+      $SIG{ALRM} = sub {
+        kill "TERM", $pid;
+        for (1 .. 50) { exit 124 if waitpid($pid, 1) != 0; select(undef, undef, undef, 0.1) }
+        kill "KILL", $pid;
+        waitpid($pid, 0);
+        exit 124;
+      };
+      alarm $seconds;
+      waitpid($pid, 0);
+      exit($? >> 8);
+    ' "$seconds" "$@"
+  fi
+}
 
 echo "Booting old release (${OLD_VERSION}) as a daemon (timeout ${BOOT_TIMEOUT}s)..."
 
@@ -104,10 +141,31 @@ if [ "$BOOT_TIMEOUT" -eq 0 ]; then
   exit 1
 fi
 
+boot_deadline=$((SECONDS + BOOT_TIMEOUT))
+
 set +e
-timeout -k 5 "${BOOT_TIMEOUT}" ./bin/"${RELEASE_NAME}" daemon
+run_with_timeout "${BOOT_TIMEOUT}" ./bin/"${RELEASE_NAME}" daemon
 DAEMON_EXIT=$?
 set -e
+
+# daemon returns once the node answers is_alive, which is before its
+# applications have started. An upgrade applied then runs in the middle of
+# the boot. init:get_status/0 is {started,started} only once the boot script
+# has run to its end, which is every application of the release started, so
+# that is waited for too, in what is left of boot-timeout-seconds. A node
+# that never gets there is reported below as one that did not boot, with
+# its log.
+if [ "$DAEMON_EXIT" -eq 0 ]; then
+  DAEMON_EXIT=1
+  while [ "$SECONDS" -lt "$boot_deadline" ]; do
+    boot_status=$(./bin/"${RELEASE_NAME}" eval 'init:get_status().' 2>/dev/null | tr -d '[:space:]' || true)
+    if [ "$boot_status" = "{started,started}" ]; then
+      DAEMON_EXIT=0
+      break
+    fi
+    sleep 1
+  done
+fi
 
 if [ "$DAEMON_EXIT" -ne 0 ]; then
   # The daemon subcommand backgrounds the node under run_erl, which
@@ -157,7 +215,7 @@ if [ "$DAEMON_EXIT" -ne 0 ]; then
   echo "::error title=Release did not boot::${RELEASE_NAME} did not boot within ${BOOT_TIMEOUT}s. See the boot log (and crash dump, if any) printed above for the actual reason, rather than treating this as a generic timeout. A common real-world cause: a vm.args line with a \${SOME_VAR} placeholder that was never substituted because RELX_REPLACE_OS_VARS wasn't set to \"true\" with that variable supplied as env: on this step, or an application that crashes outright when an env var it assumes is always set is missing - see the README's 'Booting a release that needs environment variables' section. The log above can contain whatever your own application logged or crashed on, including a secret it fetched itself rather than one that came in through this step's own env: - mask that yourself with ::add-mask:: if that's a risk for your release, the same as for an upgrade-time crash (see the README)."
   exit 1
 fi
-echo "Node is up."
+echo "Node is up and every application of the release has started."
 
 # Same rationale as the Mix side: confirms a genuine hot swap, not a
 # disguised restart, by comparing the OS pid before and after.
@@ -278,7 +336,7 @@ echo "Synthesizing and applying the upgrade ${OLD_VERSION} -> ${NEW_VERSION} (ti
 # upgrade has already failed to meet its bound, so there's nothing to
 # wait longer for.
 set +e
-timeout -k 5 "${UPGRADE_TIMEOUT}" ./bin/"${RELEASE_NAME}" eval "$RPC_EXPR" >/dev/null 2>&1
+run_with_timeout "${UPGRADE_TIMEOUT}" ./bin/"${RELEASE_NAME}" eval "$RPC_EXPR" >/dev/null 2>&1
 RPC_EXIT=$?
 set -e
 

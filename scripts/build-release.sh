@@ -32,6 +32,12 @@ patch_app_versions
 patch_relx_release_vsn
 
 cd "$WORKING_DIRECTORY" || exit 1
+
+# The same suffix the patching above appends, for a project whose vsn it
+# cannot patch: one computed by a script or read from the environment. Its
+# build-command can use it to build a version of its own for this ref.
+export RELUP_GUARD_VERSION_SUFFIX="$SUFFIX"
+
 bash -euo pipefail -c "$BUILD_COMMAND"
 
 RELEASE_ROOT="_build/${PROFILE}/rel/${RELEASE_NAME}"

@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- The upgrade is no longer applied to a release that is still booting. The daemon command returns once the node answers, which is before its applications have started. The action now also waits for `init:get_status/0` to return `{started, started}`, within the same `boot-timeout-seconds`.
+- `boot-timeout-seconds` and `upgrade-timeout-seconds` work on a macOS runner, which has no `timeout` command: `gtimeout` is used where it exists, and Perl otherwise.
+- A node that `stop` could not reach is ended by its node name, so none is left running on the runner.
+
+### Added
+
+- `RELUP_GUARD_VERSION_SUFFIX` is exported to `build-command`, for a project whose version the patching cannot change.
+
 ## 1.1.1
 
 ### Fixed

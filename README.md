@@ -40,6 +40,7 @@ Your project needs the following already in place; `relup-guard-erlang` does not
 - The calling workflow must check out the repository with `fetch-depth: 0`, so both `old-ref` and `new-ref` are reachable as git history.
 - The calling workflow must set up the Erlang/rebar3 toolchain itself (e.g. with `erlef/setup-beam`), matching whatever `.tool-versions` or version pins your project uses.
 - A Linux or macOS runner (e.g. `ubuntu-24.04`).
+  On macOS nothing has to be installed: where neither `timeout` nor `gtimeout` exists, the boot and upgrade timeouts are enforced with Perl.
   relx releases only support daemon/pid/eval boot-script subcommands on Unix; Windows releases use a separate service wrapper with none of them, so `relup-guard-erlang` fails fast with an explanation rather than running on `windows-*`.
 
 `relup-guard-erlang` checks out `old-ref` and then `new-ref` in place, in the job's own working directory, so it leaves the checkout on `new-ref` when it finishes.
@@ -148,6 +149,12 @@ jobs:
 If the schema needs to exist before the release will boot, run migrations against that database as a step before `relup-guard-erlang`, the same way you would before a normal integration test job.
 `relup-guard-erlang` has no opinion on this either way - it boots whatever `bin/<name> daemon` boots, exactly as a real deploy would.
 
+### A version the action cannot patch
+
+`relup-guard-erlang` gives each ref a version of its own by appending a suffix to the `vsn` of each application and of the relx release.
+A `vsn` it does not recognize, one computed by a script or read from the environment, is left as it is, and both refs then build the same version.
+For that case the suffix is exported to `build-command` as `RELUP_GUARD_VERSION_SUFFIX`, the first 12 characters of the commit of the ref being built, so the command can set a version of its own with it.
+
 ### Inputs
 
 | Input | Required | Default | Description |
@@ -158,7 +165,7 @@ If the schema needs to exist before the release will boot, run migrations agains
 | `profile` | no | `prod` | rebar3 profile used to build both releases. |
 | `working-directory` | no | `.` | Directory containing the `rebar.config` that defines the release, relative to the repository root. Use this when the release isn't built from the repository root. |
 | `build-command` | no | `rebar3 as <profile> release` | Command run to assemble (not package) the release, once per ref, in `working-directory`. Must leave an assembled release under `_build/<profile>/rel/<release-name>`, not a tarball - this action packages the tarball itself once it has also injected the generated appup and a flat `.rel` file, both of which `release_handler` needs and relx does not produce on its own. |
-| `boot-timeout-seconds` | no | `30` | How long to wait for the old release to boot before failing. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
+| `boot-timeout-seconds` | no | `30` | How long to wait for the old release to boot, which is every application of the release started, before failing. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
 | `upgrade-timeout-seconds` | no | `60` | How long to wait for the unpack/make_relup/install/make_permanent sequence to finish before treating it as hung and failing fast, rather than relying on the calling job's own timeout. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
 | `fail-on-relup-warnings` | no | `false` | Treat `systools:make_relup/4` warnings, and relup-guard-erlang's own "module loaded but possibly never started" check, as failures instead of only annotating them with `::warning::`. |
 
@@ -182,7 +189,8 @@ If the schema needs to exist before the release will boot, run migrations agains
    `rebar3 appup generate` (pointed at both versions explicitly - its own defaults don't do anything useful once two versions coexist) writes the `.appup` file into a shared, unversioned location, not into the assembled release's own `lib/<app>-<new-vsn>/ebin/` - this action copies it there itself, along with a flat `releases/<name>-<vsn>.rel` (see step 6). The tarball is then built with a plain `tar`, not relx's own `tar` command: that command always re-triggers a fresh release assembly first, which silently wipes anything placed directly under `releases/` moments earlier, including that flat `.rel` file.
 5. **Fail fast if the versions are still identical.**
    The one case step 2's suffix can't paper over: old-ref and new-ref resolving to the exact same commit, which gets the exact same suffix too, and genuinely has no second version to relup against.
-6. **Boot the old release as a daemon**, under a node name and cookie unique to this run (see the note on `vm.args` above) and with Erlang distribution restricted to loopback.
+6. **Boot the old release as a daemon, and wait until it has finished booting**, under a node name and cookie unique to this run (see the note on `vm.args` above) and with Erlang distribution restricted to loopback.
+   The daemon command returns once the node answers, which is before its applications have started, so "booted" is `init:get_status/0` returning `{started, started}`: the boot script ran to its end. An upgrade is never applied to a release that is still starting.
 7. **Unpack the new release into it** via `release_handler:unpack_release/1`, which places the new `.rel` and `lib/<app>-<new-version>/ebin` alongside the old ones on the already-running node.
    If the tarball is missing the flat `.rel` file, this fails with a specific explanation naming that exact missing path, rather than the raw `{error, {enoent, Path}}` tuple `unpack_release/1` itself returns.
 8. **Synthesize the relup** via `systools:make_relup/4`, now that both versions' `.rel` files and the new version's `.appup` file coexist on that node - this is the step most naive "does it build" checks skip entirely.
